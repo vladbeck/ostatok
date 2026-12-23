@@ -1,0 +1,799 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121211">
+<link rel="icon" href="data:,">
+<title>Кубизм: эксперимент</title>
+<style>
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+html,body{height:100%;background:#121211;color:#e6e1d4;font:16px/1.4 "PT Mono",ui-monospace,Menlo,monospace;-webkit-text-size-adjust:100%}
+body{overscroll-behavior:none;-webkit-tap-highlight-color:transparent}
+main{height:100dvh;max-width:560px;margin:auto;display:flex;flex-direction:column;align-items:center;gap:12px;
+padding:max(12px,env(safe-area-inset-top)) 14px max(14px,env(safe-area-inset-bottom))}
+button,.file{font:inherit;color:inherit;background:none;border:1px solid #6d695f;min-height:46px;padding:8px 14px;cursor:pointer;display:flex;align-items:center;justify-content:center;text-align:center;touch-action:manipulation}
+button:disabled{opacity:.35;cursor:default}
+button.main{background:#e6e1d4;color:#121211;border-color:#e6e1d4}
+button:focus-visible,.file:focus-within{outline:2px solid #c99a4e;outline-offset:2px}
+.file input{position:absolute;opacity:0;width:1px;height:1px}
+.row{display:flex;gap:8px;width:100%}.row>*{flex:1}
+.stage{flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;container-type:size}
+.box{position:relative;width:min(100cqw,75cqh);aspect-ratio:3/4;background:#1d1c1a;overflow:hidden}
+.box>video,.box>canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.guide{position:absolute;inset:12% 14%;border:1px solid #e6e1d4aa;pointer-events:none}
+#thumbs button{padding:0;min-height:0;aspect-ratio:3/4;position:relative;font-size:11px;overflow:hidden}
+#thumbs canvas{position:absolute;inset:0;width:100%;height:100%}
+#thumbs span{position:relative;background:#121211b0;padding:1px 3px}
+#thumbs .now{border-color:#c99a4e;box-shadow:0 0 0 1px #c99a4e}
+#say{min-height:2.8em;text-align:center;font-size:14px}
+#modes button{padding:8px 4px;font-size:14px}
+#modes [aria-pressed=true]{background:#e6e1d4;color:#121211}
+#art{touch-action:none}
+</style>
+</head>
+<body>
+<main id="shoot">
+  <p id="say" aria-live="polite"></p>
+  <div class="stage"><div class="box"><video id="cam" muted playsinline autoplay></video><canvas id="still" width="600" height="800" hidden></canvas><div class="guide"></div></div></div>
+  <div class="row" id="thumbs"></div>
+  <div class="row"><button id="snap" class="main">Открыть камеру</button><label class="file">Из галереи<input id="file" type="file" accept="image/*" multiple></label></div>
+  <div class="row"><button id="demo">Пример: кувшин</button><button id="make" disabled>Собрать</button></div>
+</main>
+<main id="show" hidden>
+  <div class="stage"><div class="box"><canvas id="art" role="img" aria-label="Кубистическая композиция из пяти снимков"></canvas></div></div>
+  <div class="row" id="modes"><button>Осколки</button><button>По контуру</button><button>Объём</button></div>
+  <div class="row"><button id="again">Другой расклад</button><button id="back">К снимкам</button></div>
+</main>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const W = 600, H = 800, AREA = W * H;
+const SW = 150, SH = 200, K = 4; // уменьшенный снимок для поиска предмета
+const FRONT = 0, LEFT = 1, RIGHT = 2, TOP = 3, BACK = 4;
+const NAMES = ['спереди', 'слева', 'справа', 'сверху', 'сзади'];
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const canvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
+function random(seed) {
+  const r = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  r.in = (a, b) => a + (b - a) * r();
+  return r;
+}
+
+// ---------- Матрицы 2x3 ----------
+const mul = (m, n) => [
+  m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+  m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+  m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+const apply = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+function invert(m) {
+  const d = m[0] * m[3] - m[1] * m[2];
+  return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d];
+}
+/** Точка c уходит в (c + d), вокруг неё поворот и масштаб. */
+function around(cx, cy, dx, dy, a, s) {
+  const c = Math.cos(a) * s, n = Math.sin(a) * s;
+  return [c, n, -n, c, cx + dx - c * cx + n * cy, cy + dy - n * cx - c * cy];
+}
+/** Лучшее аффинное преобразование точек from в точки to. */
+function fit(from, to) {
+  let n = from.length, mx = 0, my = 0, tx = 0, ty = 0;
+  from.forEach((p, i) => { mx += p[0] / n; my += p[1] / n; tx += to[i][0] / n; ty += to[i][1] / n; });
+  let xx = 1e-3, xy = 0, yy = 1e-3, ux = 0, uy = 0, vx = 0, vy = 0;
+  from.forEach((p, i) => {
+    const x = p[0] - mx, y = p[1] - my, u = to[i][0] - tx, v = to[i][1] - ty;
+    xx += x * x; xy += x * y; yy += y * y; ux += u * x; uy += u * y; vx += v * x; vy += v * y;
+  });
+  const d = xx * yy - xy * xy;
+  const a = (ux * yy - uy * xy) / d, c = (uy * xx - ux * xy) / d, b = (vx * yy - vy * xy) / d, e = (vy * xx - vx * xy) / d;
+  return [a, b, c, e, tx - a * mx - c * my, ty - b * mx - e * my];
+}
+
+// ---------- Палитра ----------
+const RAMPS = [
+  ['#24180d', '#64441f', '#a37536', '#c9a063', '#e9d8b0'], // охра
+  ['#1b1d1e', '#4a4d4c', '#83857f', '#b0afa5', '#dfdccf'], // серый
+  ['#0f1813', '#23362b', '#3c5645', '#6c7f69', '#b3baa0'], // тёмно-зелёный
+].map((r) => {
+  const c = r.map((h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)));
+  return Array.from({ length: 256 }, (_, i) => {
+    const t = (i / 255) * 4, k = Math.min(3, Math.floor(t));
+    return c[k].map((v, j) => Math.round(lerp(v, c[k + 1][j], t - k)));
+  });
+});
+const tint = (hue, t) => `rgb(${RAMPS[hue][Math.round(clamp(t, 0, 1) * 255)]})`;
+
+// ---------- Снимок: предмет, фон, светлота ----------
+function blur(src, w, h, r) {
+  let a = src;
+  for (const [step, len, lines, jump] of [[1, w, h, w], [w, h, w, 1]]) {
+    const out = new Float32Array(a.length);
+    for (let l = 0; l < lines; l++) for (let i = 0; i < len; i++) {
+      let s = 0;
+      for (let k = -r; k <= r; k++) s += a[l * jump + clamp(i + k, 0, len - 1) * step];
+      out[l * jump + i * step] = s / (2 * r + 1);
+    }
+    a = out;
+  }
+  return a;
+}
+/** Наибольшее (sign 1) или наименьшее (sign -1) в квадрате радиуса r. */
+function spread(src, r, sign) {
+  let a = src;
+  for (const [step, len, lines, jump] of [[1, SW, SH, SW], [SW, SH, SW, 1]]) {
+    const out = new Float32Array(a.length);
+    for (let l = 0; l < lines; l++) for (let i = 0; i < len; i++) {
+      let m = -9;
+      for (let k = Math.max(0, i - r); k <= Math.min(len - 1, i + r); k++) m = Math.max(m, sign * a[l * jump + k * step]);
+      out[l * jump + i * step] = sign * m;
+    }
+    a = out;
+  }
+  return a;
+}
+function components(on) {
+  const id = new Int32Array(on.length).fill(-1), list = [];
+  for (let s = 0; s < on.length; s++) {
+    if (!on[s] || id[s] >= 0) continue;
+    const c = [s]; id[s] = list.length;
+    for (let i = 0; i < c.length; i++) {
+      const p = c[i], x = p % SW;
+      for (const q of [x > 0 ? p - 1 : -1, x < SW - 1 ? p + 1 : -1, p - SW, p + SW])
+        if (q >= 0 && q < on.length && on[q] && id[q] < 0) { id[q] = list.length; c.push(q); }
+    }
+    list.push(c);
+  }
+  return list;
+}
+function findObject(d) {
+  const at = (x, y) => { const i = (y * SW + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+  const mean = (pts) => { const s = [0, 0, 0]; for (const p of pts) p.forEach((v, i) => (s[i] += v / pts.length)); return s; };
+  const strip = (n, get) => Array.from({ length: n }, (_, i) => {
+    const pts = [];
+    for (let k = -3; k <= 3; k++) for (let e = 1; e < 5; e++) pts.push(get(clamp(i + k, 0, n - 1), e));
+    return mean(pts);
+  });
+  const L = strip(SH, (i, e) => at(e, i)), R = strip(SH, (i, e) => at(SW - 1 - e, i));
+  const T = strip(SW, (i, e) => at(i, e)), B = strip(SW, (i, e) => at(i, SH - 1 - e));
+  const far = (p, q) => {
+    const r = p[0] - q[0], g = p[1] - q[1], b = p[2] - q[2], l = 0.3 * r + 0.59 * g + 0.11 * b;
+    return Math.hypot(l * (l < 0 ? 0.65 : 0.85), 1.5 * Math.hypot(r - l, g - l, b - l)); // тень прощаем больше, чем цвет
+  };
+  const mix = (a, b, t) => a.map((v, i) => lerp(v, b[i], t));
+  let dist = new Float32Array(SW * SH);
+  for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) {
+    const p = at(x, y);
+    dist[y * SW + x] = Math.min(far(p, mix(L[y], R[y], x / SW)), far(p, mix(T[x], B[x], y / SH)), far(p, L[y]), far(p, R[y]));
+  }
+  dist = blur(dist, SW, SH, 1);
+  // Порог Оцу
+  const hist = new Array(128).fill(0);
+  for (const v of dist) hist[Math.min(127, v | 0)]++;
+  let sum = 0, best = 0, cut = 25, wb = 0, sb = 0;
+  hist.forEach((n, i) => (sum += n * i));
+  hist.forEach((n, i) => {
+    wb += n; sb += n * i;
+    const wf = dist.length - wb;
+    if (!wb || !wf) return;
+    const v = wb * wf * (sb / wb - (sum - sb) / wf) ** 2;
+    if (v > best) { best = v; cut = i; }
+  });
+  cut = clamp(cut * 0.8, 12, 45);
+  const parts = components(Array.from(dist, (v) => v > cut));
+  const weight = (c) => c.reduce((s, p) => s + Math.exp(-(((p % SW) / SW - 0.5) ** 2 + (Math.floor(p / SW) / SH - 0.5) ** 2) * 9), 0);
+  const w = parts.map(weight), top = Math.max(0, ...w);
+  let mask = new Float32Array(SW * SH);
+  parts.forEach((c, i) => { if (w[i] > top * 0.2) for (const p of c) mask[p] = 1; });
+  mask = spread(spread(mask, 5, 1), 5, -1); // выемки там, где предмет сливается с фоном
+  for (const c of components(Array.from(mask, (v) => !v))) // мелкие дыры внутри
+    if (c.length < 360 && !c.some((p) => p % SW === 0 || p % SW === SW - 1 || p < SW || p >= SW * (SH - 1))) for (const p of c) mask[p] = 1;
+  const share = mask.reduce((a, b) => a + b, 0) / mask.length;
+  const found = share > 0.03 && share < 0.75;
+  if (!found) for (let i = 0; i < mask.length; i++)
+    mask[i] = +(((i % SW) / SW - 0.5) ** 2 / 0.1 + (Math.floor(i / SW) / SH - 0.5) ** 2 / 0.12 < 1);
+  return { mask, found };
+}
+function analyse(photo) {
+  const small = canvas(SW, SH), g = small.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(photo, 0, 0, SW, SH);
+  const { mask, found } = findObject(g.getImageData(0, 0, SW, SH).data);
+  // Границы предмета без случайных выступов
+  const cols = new Float32Array(SW), rows = new Float32Array(SH);
+  let total = 0;
+  mask.forEach((v, i) => { cols[i % SW] += v; rows[(i / SW) | 0] += v; total += v; });
+  const edge = (a, from, dir) => { let s = 0, i = from; for (; i >= 0 && i < a.length; i += dir) if ((s += a[i]) > total * 0.004) break; return i; };
+  const x0 = edge(cols, 0, 1), x1 = edge(cols, SW - 1, -1) + 1, y0 = edge(rows, 0, 1), y1 = edge(rows, SH - 1, -1) + 1;
+  // Края по высоте: нужны варианту «Объём»
+  const span = [];
+  for (let y = 0; y < SH; y++) {
+    let a = SW, b = -1;
+    for (let x = 0; x < SW; x++) if (mask[y * SW + x]) { a = Math.min(a, x); b = x + 1; }
+    span.push(b < 0 ? null : [a, b]);
+  }
+  const extent = (t) => {
+    const y = lerp(y0, y1 - 1, clamp(t, 0, 1)), hit = [];
+    for (let k = -5; k <= 5; k++) { const s = span[Math.round(y) + k]; if (s) hit.push(s); }
+    const a = hit.length ? hit.reduce((s, h) => s + h[0], 0) / hit.length : x0, b = hit.length ? hit.reduce((s, h) => s + h[1], 0) / hit.length : x1;
+    return { y: y * K, c: ((a + b) / 2) * K, w: ((b - a) / 2) * K };
+  };
+  // Светлота, растянутая по самому предмету
+  const data = photo.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  let lum = new Float32Array(AREA);
+  for (let i = 0; i < AREA; i++) lum[i] = 0.3 * data[i * 4] + 0.59 * data[i * 4 + 1] + 0.11 * data[i * 4 + 2];
+  lum = blur(lum, W, H, 1);
+  const inside = [];
+  for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) if (mask[y * SW + x]) inside.push(lum[y * K * W + x * K]);
+  inside.sort((a, b) => a - b);
+  let lo = inside[(inside.length * 0.03) | 0], hi = inside[(inside.length * 0.97) | 0];
+  if (hi - lo < 60) { const m = (hi + lo) / 2; lo = m - 30; hi = m + 30; }
+  const soft = blur(mask, SW, SH, 1), wide = blur(mask, SW, SH, 2);
+  const sample = (a, x, y) => {
+    x = clamp(x / K - 0.5, 0, SW - 1.001); y = clamp(y / K - 0.5, 0, SH - 1.001);
+    const i = x | 0, j = y | 0, p = j * SW + i;
+    return lerp(lerp(a[p], a[p + 1], x - i), lerp(a[p + SW], a[p + SW + 1], x - i), y - j);
+  };
+  const images = RAMPS.map(() => new ImageData(W, H)), tone = new Float32Array(SW * SH);
+  for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i++) {
+    const a = smooth(0.35, 0.65, sample(soft, x, y));
+    if (!a) continue;
+    // Тёмный край: контур предмета, когда он ложится на грань
+    const t = clamp(0.14 + (0.8 * (lum[i] - lo)) / (hi - lo), 0.04, 0.98) * lerp(0.4, 1, smooth(0.45, 0.85, sample(wide, x, y)));
+    if (x % K === 0 && y % K === 0) tone[(y / K) * SW + x / K] = t;
+    for (let h = 0; h < 3; h++) {
+      const c = RAMPS[h][(t * 255) | 0], o = images[h].data;
+      o[i * 4] = c[0]; o[i * 4 + 1] = c[1]; o[i * 4 + 2] = c[2]; o[i * 4 + 3] = a * 255;
+    }
+  }
+  const tex = images.map((im) => { const c = canvas(W, H); c.getContext('2d').putImageData(im, 0, 0); return c; });
+  return { photo, found, mask, tone, tex, extent, box: { x: x0 * K, y: y0 * K, w: (x1 - x0) * K, h: (y1 - y0) * K } };
+}
+const hit = (shot, x, y) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : shot.mask[((y / K) | 0) * SW + ((x / K) | 0)]);
+
+/** Как каждый снимок ложится на картину до сдвигов. */
+function placing(shots) {
+  const f = shots[FRONT].box, s = Math.min(410 / f.w, 560 / f.h), fw = f.w * s, fh = f.h * s, cy = 415;
+  return shots.map(({ box: b }, v) => {
+    const k = v === TOP ? Math.min(fw / b.w, 380 / b.h) : Math.min(fh / b.h, 460 / b.w);
+    const y = v === TOP ? cy - fh * 0.22 : cy;
+    return [k, 0, 0, k, W / 2 - k * (b.x + b.w / 2), y - k * (b.y + b.h / 2)];
+  });
+}
+
+// ---------- Сетка граней с общими вершинами ----------
+const area = (p) => { let s = 0; for (let i = 0; i < p.length; i++) { const a = p[i], b = p[(i + 1) % p.length]; s += a[0] * b[1] - b[0] * a[1]; } return s / 2; };
+const around2 = (p) => p.reduce((s, a, i) => { const b = p[(i + 1) % p.length]; return s + Math.hypot(a[0] - b[0], a[1] - b[1]); }, 0);
+const fat = (p) => Math.abs(area(p)) / around2(p) ** 2; // квадрат 0.0625, игла около 0
+function centre(p) {
+  const s = area(p); let x = 0, y = 0;
+  p.forEach((a, i) => { const b = p[(i + 1) % p.length], k = a[0] * b[1] - b[0] * a[1]; x += (a[0] + b[0]) * k; y += (a[1] + b[1]) * k; });
+  return [x / (6 * s), y / (6 * s)];
+}
+function within(p, x, y) {
+  let on = false;
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++)
+    if (p[i][1] > y !== p[j][1] > y && x < ((p[j][0] - p[i][0]) * (y - p[i][1])) / (p[j][1] - p[i][1]) + p[i][0]) on = !on;
+  return on;
+}
+function samples(p, n = 14) {
+  const xs = p.map((a) => a[0]), ys = p.map((a) => a[1]), x0 = Math.min(...xs), y0 = Math.min(...ys);
+  const dx = (Math.max(...xs) - x0) / n, dy = (Math.max(...ys) - y0) / n, out = [];
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { const x = x0 + (i + 0.5) * dx, y = y0 + (j + 0.5) * dy; if (within(p, x, y)) out.push([x, y]); }
+  return out;
+}
+const poly = (mesh, f, pos = mesh.v) => f.map((i) => pos[i]);
+/** Где вершины при наклоне. Край картины неподвижен, вдоль него скользить можно. */
+function place(mesh, tx, ty) {
+  if (mesh.place) return mesh.place(tx, ty);
+  return mesh.v.map(([x, y], i) => [
+    x < 0.5 || x > W - 0.5 ? x : x + tx * mesh.z[i] * 15,
+    y < 0.5 || y > H - 0.5 ? y : y + ty * mesh.z[i] * 15,
+  ].map((c, k) => ((k ? x < 0.5 || x > W - 0.5 : y < 0.5 || y > H - 0.5) && isCorner(x, y) ? [x, y][k] : c)));
+}
+const isCorner = (x, y) => (x < 0.5 || x > W - 0.5) && (y < 0.5 || y > H - 0.5);
+const crosses = (a, b, c, d) => {
+  const o = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  return o(a, b, c) * o(a, b, d) < -1e-6 && o(c, d, a) * o(c, d, b) < -1e-6;
+};
+/** 12–20 граней, все крупные, картина закрыта без наложений даже при крайнем наклоне. */
+function sound(mesh) {
+  if (mesh.f.length < 12 || mesh.f.length > 20) return false;
+  const edges = new Map();
+  for (const f of mesh.f) f.forEach((a, i) => { const b = f[(i + 1) % f.length]; edges.set(a < b ? a + ' ' + b : b + ' ' + a, [a, b]); });
+  const list = [...edges.values()];
+  for (const [tx, ty] of [[0, 0], [1, 1], [-1, 1], [1, -1], [-1, -1], [1, 0], [-1, 0]]) {
+    const pos = place(mesh, tx, ty);
+    let sum = 0;
+    for (const f of mesh.f) { const a = area(poly(mesh, f, pos)); if (a < AREA * 0.009) return false; sum += a; }
+    if (Math.abs(sum - AREA) > 1) return false;
+    for (let i = 0; i < list.length; i++) for (let j = 0; j < i; j++)
+      if (crosses(pos[list[i][0]], pos[list[i][1]], pos[list[j][0]], pos[list[j][1]])) return false;
+  }
+  return true;
+}
+
+// ---------- Вариант 1. Осколки ----------
+function cut(mesh, fi, px, py, angle, min) {
+  const f = mesh.f[fi], nx = -Math.sin(angle), ny = Math.cos(angle);
+  const side = f.map((i) => { const s = (mesh.v[i][0] - px) * nx + (mesh.v[i][1] - py) * ny; return Math.abs(s) < 16 ? 0 : s; });
+  const loop = [], ends = [];
+  f.forEach((a, i) => {
+    const j = (i + 1) % f.length, b = f[j];
+    if (side[i] === 0) ends.push(loop.length);
+    loop.push({ p: mesh.v[a], i: a });
+    if (side[i] * side[j] < 0) {
+      const t = side[i] / (side[i] - side[j]);
+      ends.push(loop.length);
+      loop.push({ p: [lerp(mesh.v[a][0], mesh.v[b][0], t), lerp(mesh.v[a][1], mesh.v[b][1], t)], edge: [a, b] });
+    }
+  });
+  if (ends.length !== 2) return false;
+  const one = loop.slice(ends[0], ends[1] + 1), two = [...loop.slice(ends[1]), ...loop.slice(0, ends[0] + 1)];
+  for (const h of [one, two]) { const p = h.map((q) => q.p); if (h.length < 3 || area(p) < min || fat(p) < 0.026) return false; }
+  for (const q of loop) if (q.edge) {
+    q.i = mesh.v.push(q.p) - 1;
+    const [a, b] = q.edge;
+    for (const g of mesh.f) for (let k = 0; k < g.length; k++) { // сосед получает ту же вершину
+      const n = g[(k + 1) % g.length];
+      if ((g[k] === a && n === b) || (g[k] === b && n === a)) { g.splice(k + 1, 0, q.i); break; }
+    }
+  }
+  mesh.f[fi] = one.map((q) => q.i);
+  mesh.f.push(two.map((q) => q.i));
+  return true;
+}
+function shards(r, scene) {
+  const mesh = { v: [[0, 0], [W, 0], [W, H], [0, H]], f: [[0, 1, 2, 3]] };
+  const lean = r() < 0.5 ? 1 : -1;
+  const angles = [lean * r.in(1.1, 1.3), -lean * r.in(0.95, 1.2), lean * r.in(0.15, 0.4), -lean * r.in(0.3, 0.55)];
+  const lines = [[W / 2 - 95, 400, 0], [W / 2 + 90, 420, 1], [W / 2, 300, 2], [W / 2, 560, 3]];
+  for (const [x, y, a] of lines) {
+    const px = x + r.in(-45, 45), py = y + r.in(-50, 50);
+    for (let i = mesh.f.length - 1; i >= 0; i--) cut(mesh, i, px, py, angles[a], AREA * 0.022);
+  }
+  const want = 14 + Math.floor(r() * 5);
+  for (let k = 0; k < 90 && mesh.f.length < want; k++) {
+    const order = mesh.f.map((f, i) => { const p = poly(mesh, f); return [area(p) * (1 + 1.1 * scene.cover(p)) * r.in(0.8, 1.2), i]; }).sort((a, b) => b[0] - a[0]);
+    const i = order[Math.floor(k / 12) % order.length][1], c = centre(poly(mesh, mesh.f[i]));
+    cut(mesh, i, c[0] + r.in(-25, 25), c[1] + r.in(-25, 25), angles[Math.floor(r() * 4)] + r.in(-0.12, 0.12), AREA * 0.02);
+  }
+  return mesh;
+}
+
+// ---------- Вариант 2. По контуру ----------
+function outline(scene) {
+  // Обход границы силуэта, уже лежащего на картине
+  const S = 5, w = W / S, h = H / S, on = (x, y) => x >= 0 && y >= 0 && x < w && y < h && scene.solid((x + 0.5) * S, (y + 0.5) * S);
+  let best = [];
+  const seen = new Set();
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (!on(x, y) || on(x - 1, y) || seen.has(y * w + x)) continue;
+    const path = [], D = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+    let cx = x, cy = y, dir = 6;
+    for (let n = 0; n < 3000; n++) {
+      path.push([(cx + 0.5) * S, (cy + 0.5) * S]); seen.add(cy * w + cx);
+      let k = 0;
+      for (; k < 8; k++) { const d = (dir + 6 + k) % 8; if (on(cx + D[d][0], cy + D[d][1])) { dir = d; break; } }
+      if (k === 8) break;
+      cx += D[dir][0]; cy += D[dir][1];
+      if (cx === x && cy === y) break;
+    }
+    if (path.length > best.length) best = path;
+  }
+  return best;
+}
+function corners(path, count, gap) {
+  if (path.length < 8) return [];
+  const far = (o) => path.reduce((b, p, i) => (Math.hypot(p[0] - o[0], p[1] - o[1]) > Math.hypot(path[b][0] - o[0], path[b][1] - o[1]) ? i : b), 0);
+  const a = far(path[0]), keep = [a, far(path[a])].sort((x, y) => x - y);
+  while (keep.length < count) {
+    let top = 0, at = -1;
+    path.forEach((p, i) => {
+      if (keep.some((k) => Math.hypot(path[k][0] - p[0], path[k][1] - p[1]) < gap)) return;
+      let j = keep.findIndex((k) => k > i); if (j < 0) j = 0;
+      const A = path[keep[(j + keep.length - 1) % keep.length]], B = path[keep[j]];
+      const d = Math.abs((B[0] - A[0]) * (p[1] - A[1]) - (B[1] - A[1]) * (p[0] - A[0])) / (Math.hypot(B[0] - A[0], B[1] - A[1]) + 1);
+      if (d > top) { top = d; at = i; }
+    });
+    if (at < 0) break;
+    keep.push(at); keep.sort((x, y) => x - y);
+  }
+  return keep.map((i) => path[i]);
+}
+function delaunay(v) {
+  const out = [], n = v.length;
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) for (let k = j + 1; k < n; k++) {
+    const [ax, ay] = v[i], bx = v[j][0] - ax, by = v[j][1] - ay, cx = v[k][0] - ax, cy = v[k][1] - ay, d = 2 * (bx * cy - by * cx);
+    if (Math.abs(d) < 1) continue;
+    const b2 = bx * bx + by * by, c2 = cx * cx + cy * cy, ux = (cy * b2 - by * c2) / d, uy = (bx * c2 - cx * b2) / d, r2 = ux * ux + uy * uy;
+    if (v.every((p, m) => m === i || m === j || m === k || (p[0] - ax - ux) ** 2 + (p[1] - ay - uy) ** 2 > r2 - 1e-6)) out.push(d > 0 ? [i, j, k] : [i, k, j]);
+  }
+  return out;
+}
+function join(f, g) {
+  const next = new Map(), has = (p, a, b) => p.some((x, i) => x === a && p[(i + 1) % p.length] === b);
+  let shared = 0;
+  for (const [p, q] of [[f, g], [g, f]]) for (let i = 0; i < p.length; i++) {
+    const a = p[i], b = p[(i + 1) % p.length];
+    if (has(q, b, a)) { shared++; continue; }
+    if (next.has(a)) return null;
+    next.set(a, b);
+  }
+  if (!shared || !next.size) return null;
+  const start = next.keys().next().value, loop = [];
+  let at = start;
+  do { loop.push(at); at = next.get(at); } while (at !== start && at !== undefined && loop.length <= next.size);
+  return loop.length === next.size ? loop : null;
+}
+function contour(r, scene) {
+  const jit = (p, k) => [p[0] + r.in(-k, k), p[1] + r.in(-k, k)];
+  const v = [[0, 0], [W, 0], [W, H], [0, H]];
+  v.push([W * r.in(0.25, 0.75), 0], [W, H * r.in(0.25, 0.5)], [W * r.in(0.3, 0.7), H], [0, H * r.in(0.4, 0.75)]);
+  for (const p of corners(scene.path, 8, 65)) v.push(jit([clamp(p[0], 45, W - 45), clamp(p[1], 45, H - 45)], 9));
+  // Сильные перепады света внутри
+  const spots = [];
+  for (let y = 90; y < H - 90; y += 12) for (let x = 90; x < W - 90; x += 12) if (scene.solid(x, y))
+    spots.push([x, y, (Math.abs(scene.tone(x + 9, y) - scene.tone(x - 9, y)) + Math.abs(scene.tone(x, y + 9) - scene.tone(x, y - 9)) + 0.05) * r.in(0.5, 1)]);
+  spots.sort((a, b) => b[2] - a[2]);
+  for (let n = 0, i = 0; i < spots.length && n < 4; i++)
+    if (v.every((p) => Math.hypot(p[0] - spots[i][0], p[1] - spots[i][1]) > 75)) { v.push(spots[i].slice(0, 2)); n++; }
+  const mesh = { v, f: delaunay(v) };
+  const about = (f) => { const p = poly(mesh, f), s = samples(p, 9); return { cover: scene.cover(p), tone: s.reduce((a, q) => a + scene.tone(q[0], q[1]), 0) / (s.length || 1), area: area(p) }; };
+  let info = mesh.f.map(about);
+  const reflex = (p) => Math.max(...p.map((b, i) => {
+    const a = p[(i + p.length - 1) % p.length], c = p[(i + 1) % p.length];
+    return -((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])) / (Math.hypot(b[0] - a[0], b[1] - a[1]) * Math.hypot(c[0] - b[0], c[1] - b[1]));
+  }));
+  const want = 15 + Math.floor(r() * 4);
+  while (mesh.f.length > want || info.some((q) => q.area < AREA * 0.012)) {
+    if (mesh.f.length <= 12) break;
+    let best = null, cost = Infinity;
+    for (let i = 0; i < mesh.f.length; i++) for (let j = 0; j < i; j++) {
+      const f = join(mesh.f[i], mesh.f[j]);
+      if (!f) continue;
+      const p = poly(mesh, f), a = info[i], b = info[j], bend = reflex(p);
+      const c = Math.abs(a.tone - b.tone) + 1.2 * Math.abs(a.cover - b.cover) + (14 * Math.min(a.area, b.area)) / AREA + (6 * area(p)) / AREA +
+        (bend > 0.12 ? 1 + 3 * bend : 0) + (fat(p) < 0.03 ? 1 : 0) + r() * 0.15;
+      if (c < cost) { cost = c; best = [i, j, f]; }
+    }
+    if (!best) break;
+    const [i, j, f] = best;
+    mesh.f.splice(i, 1); info.splice(i, 1);
+    mesh.f[j] = f; info[j] = about(f);
+  }
+  return mesh;
+}
+
+// ---------- Вариант 3. Объём ----------
+function volume(r, scene) {
+  const { shots, base } = scene, rad = Math.PI / 180, cols = [-112, -38, 32, 94, 164], views = [LEFT, FRONT, RIGHT, BACK];
+  const face = [-90, 0, 90, 180];
+  const flat = (t) => 0.25 * Math.sin(t) + 0.7 * (t / (Math.PI / 2)); // между объёмом и развёрткой
+  const levels = [0.03, r.in(0.27, 0.38), r.in(0.6, 0.72), 0.98];
+  const wide = shots[FRONT].box.w / 2, mirror = r() < 0.5;
+  const pts = [], v = [], f = [], tex = [];
+  // Очень узкий или плоский предмет растягиваем, иначе грани мельчают
+  const box = shots[FRONT].box, real = box.h * base[FRONT][3], hgt = Math.max(real, 380), y0 = apply(base[FRONT], 0, box.y)[1] - (hgt - real) / 2;
+  const kx = Math.max(base[FRONT][0] * 0.74, 135 / wide);
+  levels.forEach((t, i) => cols.forEach((deg, j) => {
+    const inner = i > 0 && i < 3;
+    pts.push({ th: (deg + r.in(-15, 15)) * rad, t: clamp(t + r.in(-0.08, 0.08) * (inner ? 1 : 0.4), 0, 1) });
+  }));
+  const spot = (p, tx, ty) => {
+    const e = shots[FRONT].extent(p.t), w = lerp(Math.max(e.w, wide * 0.6), wide, 0.25) * kx;
+    const c = apply(base[FRONT], e.c, 0)[0], x = lerp(c, W / 2, 0.4) - 30 + w * flat(p.th + tx * 0.13);
+    return [mirror ? W - x : x, y0 + p.t * hgt * 0.94 + 26 + Math.cos(p.th) * (ty * 11 + 16)];
+  };
+  const body = pts.length, tops = [{ th: 150 * rad, x: 0.42 }, { th: 215 * rad, x: -0.5 }];
+  const lift = r.in(80, 105);
+  const border = [];
+  const movable = (tx, ty) => {
+    const out = pts.map((p) => spot(p, tx, ty)), a = out[0], b = out[4];
+    out.push([lerp(a[0], b[0], 0.76) + tx * 5, Math.min(a[1], b[1]) - lift + ty * 9], [lerp(a[0], b[0], 0.26) + tx * 5, Math.min(a[1], b[1]) - lift * 0.8 + ty * 9]);
+    return [...out, ...border];
+  };
+  const id = (i, j) => i * 5 + j, T2 = body, T1 = body + 1;
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 4; j++) { f.push([id(i, j), id(i, j + 1), id(i + 1, j + 1), id(i + 1, j)]); tex.push({ view: views[j], phi: face[j] * rad }); }
+  f.push([T1, id(0, 2), id(0, 1), id(0, 0)], [T1, T2, id(0, 4), id(0, 3), id(0, 2)]);
+  tex.push({ view: TOP }, { view: TOP });
+  // Фон: пять лучей от тела к краю картины
+  const rest = movable(0, 0), B = rest.length, m = (x) => (mirror ? W - x : x), at = (i) => [m(rest[i][0]), rest[i][1]];
+  border.push(
+    [m(clamp(at(T1)[0] + r.in(-90, 10), 40, W - 200)), 0], [m(W), clamp(at(4)[1] - r.in(30, 110), 60, 400)],
+    [m(clamp(at(19)[0] + r.in(-20, 60), 330, W - 30)), H], [m(clamp(at(15)[0] + r.in(-70, 30), 30, 270)), H], [m(0), clamp(at(5)[1] + r.in(-120, 60), 80, 700)],
+    [m(W), 0], [m(W), H], [m(0), H], [m(0), 0]);
+  const [bt, br, bb, bc, bl, c1, c2, c3, c0] = border.map((_, i) => B + i);
+  f.push([bt, c1, br, id(0, 4), T2, T1], [br, c2, bb, id(3, 4), id(2, 4), id(1, 4), id(0, 4)],
+    [bb, bc, id(3, 0), id(3, 1), id(3, 2), id(3, 3), id(3, 4)], [bc, c3, bl, id(1, 0), id(2, 0), id(3, 0)], [bl, c0, bt, T1, id(0, 0), id(1, 0)]);
+  if (mirror) f.forEach((p) => p.reverse());
+  const mesh = { v: movable(0, 0), f, place: movable };
+  // Точки снимка под вершинами грани
+  mesh.source = f.map((p, k) => {
+    const q = tex[k];
+    if (!q) return null;
+    const b = shots[q.view].box;
+    return { view: q.view, from: p.map((i) => {
+      if (q.view === TOP) { const u = i === T2 ? [0.45, -0.9] : i === T1 ? [-0.5, -0.9] : [clamp(flat(pts[i].th), -1, 1), Math.max(0, Math.cos(pts[i].th)) * 0.95]; return [b.x + b.w * (0.5 + u[0] / 2), b.y + b.h * (0.5 + u[1] / 2)]; }
+      const e = shots[q.view].extent(pts[i].t), s = clamp(pts[i].th - q.phi, -1.35, 1.35);
+      return [e.c + e.w * Math.sin(s), e.y];
+    }) };
+  });
+  mesh.mirror = mirror;
+  return mesh;
+}
+
+// ---------- Композиция ----------
+const BUILD = [shards, contour, volume];
+function makeScene(shots) {
+  const base = placing(shots), back = invert(base[FRONT]), f = shots[FRONT];
+  const solid = (x, y) => { const p = apply(back, x, y); return hit(f, p[0], p[1]) > 0; };
+  const tone = (x, y) => { const p = apply(back, x, y); return hit(f, p[0], p[1]) ? f.tone[((p[1] / K) | 0) * SW + ((p[0] / K) | 0)] : 0.6; };
+  const cover = (p) => { const s = samples(p, 9); return s.length ? s.filter((q) => solid(q[0], q[1])).length / s.length : 0; };
+  const scene = { shots, base, solid, tone, cover };
+  scene.path = outline(scene);
+  return scene;
+}
+function compose(scene, mode, seed) {
+  let mesh, r, tries = 0;
+  do {
+    r = random(seed * 7919 + mode * 101 + tries * 104729);
+    mesh = BUILD[tries < 200 ? mode : 0](r, scene); // запасной путь: «Осколки» складываются всегда
+    mesh.z = mesh.v.map(() => r.in(-1, 1));
+  } while (!sound(mesh) && ++tries < 400);
+  if (tries >= 400) throw new Error('Раскладка не сложилась');
+  const F = mesh.f.map((f, i) => { const p = poly(mesh, f); return { f, p, i, c: centre(p), area: area(p), cover: scene.cover(p), z: r.in(-1, 1) }; });
+  // Главные грани: вид спереди почти на своём месте
+  const keys = new Set([...F].sort((a, b) => b.cover * Math.sqrt(b.area) - a.cover * Math.sqrt(a.area)).slice(0, F.length > 15 ? 4 : 3));
+  const others = [LEFT, RIGHT, TOP, BACK].sort(() => r() - 0.5);
+  let turn = 0;
+  for (const q of [...F].sort((a, b) => b.cover - a.cover)) {
+    const src = mesh.source && mesh.source[q.i];
+    if (src) { q.view = src.view; q.from = src.from; continue; }
+        if (keys.has(q)) { q.view = FRONT; q.m = mul(around(...q.c, r.in(-9, 9), r.in(-9, 9), r.in(-0.03, 0.03), r.in(1, 1.06)), scene.base[FRONT]); continue; }
+    const near = q.cover > 0.12 && !mesh.source;
+    if (!near && r() < 0.4) { q.view = -1; continue; }
+    q.view = mesh.source ? [FRONT, BACK][turn++ % 2] : others[turn++ % 4]; // у «Объёма» за телом виден силуэт
+    const pts = samples(q.p, 9), want = near ? 0.72 : 0.38;
+    let best = Infinity;
+    for (let k = 0; k < 40; k++) {
+      const far = near ? 55 : 60 + k * 4;
+      const m = mul(around(...q.c, r.in(-far, far), r.in(-far, far), r.in(-0.32, 0.32), r.in(0.95, near ? 1.35 : 1.6)), scene.base[q.view]), n = invert(m);
+      const got = pts.filter((p) => hit(scene.shots[q.view], ...apply(n, p[0], p[1]))).length / (pts.length || 1), miss = Math.abs(got - want) + k * 0.004;
+      if (miss < best) { best = miss; q.m = m; }
+    }
+  }
+  // Цвет: соседи по возможности разные
+  const touch = (a, b) => a.f.filter((i) => b.f.includes(i)).length > 1;
+  const used = [0, 0, 0], share = [0.38, 0.4, 0.22];
+  for (const q of [...F].sort((a, b) => b.area - a.area)) {
+    const cost = share.map((s, h) => used[h] / AREA / s + F.filter((o) => o.hue === h && touch(o, q)).length * 0.45 + r() * 0.35);
+    q.hue = cost.indexOf(Math.min(...cost)); used[q.hue] += q.area;
+    const near = F.filter((o) => o.ground !== undefined && touch(o, q)).map((o) => o.ground);
+    let gap = -1;
+    for (let k = 0; k < 6; k++) { const t = q.hue === 2 ? r.in(0.3, 0.56) : r.in(0.5, 0.86), g = Math.min(1, ...near.map((n) => Math.abs(n - t))); if (g > gap) { gap = g; q.ground = t; } }
+  }
+  // Свет слева сверху: темнеет край, отвёрнутый от него
+  for (const q of F) {
+    let best = -9;
+    q.p.forEach((a, i) => {
+      const b = q.p[(i + 1) % q.p.length], l = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const n = [(b[1] - a[1]) / l, (a[0] - b[0]) / l], s = n[0] * 0.55 + n[1] * 0.8 + r.in(0, 0.9) + l / 900;
+      if (s > best) { best = s; q.edge = i; }
+    });
+    q.dark = r.in(0.34, 0.52); q.light = r.in(0.14, 0.28);
+  }
+  const edges = new Map();
+  for (const f of mesh.f) f.forEach((a, i) => { const b = f[(i + 1) % f.length], k = a < b ? a + ' ' + b : b + ' ' + a; if (!edges.has(k)) edges.set(k, [a, b, r.in(1.1, 2.3)]); });
+  return { mesh, F, edges: [...edges.values()], tries };
+}
+function paint(ctx, art, scene, tx, ty, scale) {
+  const pos = place(art.mesh, tx, ty);
+  const trace = (p) => { ctx.beginPath(); p.forEach((a, i) => (i ? ctx.lineTo(a[0], a[1]) : ctx.moveTo(a[0], a[1]))); ctx.closePath(); };
+  const root = [scale, 0, 0, scale, 0, 0];
+  ctx.setTransform(...root);
+  ctx.fillStyle = '#1b1916';
+  ctx.fillRect(0, 0, W, H);
+  ctx.lineJoin = ctx.lineCap = 'round';
+  for (const q of art.F) {
+    const p = poly(art.mesh, q.f, pos), c = centre(p);
+    ctx.save();
+    trace(p);
+    ctx.fillStyle = tint(q.hue, q.ground);
+    ctx.fill();
+    ctx.clip();
+    if (q.view >= 0) {
+      const m = q.from ? fit(q.from, p) : mul([1, 0, 0, 1, c[0] - q.c[0] + tx * q.z * 9, c[1] - q.c[1] + ty * q.z * 9], q.m);
+      ctx.setTransform(...mul(root, m));
+      ctx.drawImage(scene.shots[q.view].tex[q.hue], 0, 0);
+      ctx.setTransform(...root);
+    }
+    const a = p[q.edge], b = p[(q.edge + 1) % p.length], l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    const nx = -(b[1] - a[1]) / l, ny = (b[0] - a[0]) / l, deep = Math.max(1, ...p.map((o) => (o[0] - a[0]) * nx + (o[1] - a[1]) * ny));
+    const g = ctx.createLinearGradient(a[0], a[1], a[0] + nx * deep, a[1] + ny * deep), turn = 1 + 0.25 * (tx * nx + ty * ny);
+    g.addColorStop(0, `rgba(20,16,11,${q.dark * turn})`);
+    g.addColorStop(0.55, 'rgba(20,16,11,0)');
+    g.addColorStop(0.56, 'rgba(248,240,218,0)');
+    g.addColorStop(1, `rgba(248,240,218,${q.light * turn})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+  ctx.strokeStyle = '#17130e';
+  for (const [a, b, w] of art.edges) { ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(...pos[a]); ctx.lineTo(...pos[b]); ctx.stroke(); }
+}
+
+// ---------- Нарисованный кувшин ----------
+function jug(view) {
+  const c = canvas(W, H), g = c.getContext('2d');
+  const wall = g.createLinearGradient(0, 0, W, 300);
+  wall.addColorStop(0, '#d8d4ca'); wall.addColorStop(1, '#bdb9b0');
+  g.fillStyle = wall; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#a9a294';
+  g.fillRect(0, view === TOP ? 0 : 560, W, H);
+  g.fillStyle = 'rgba(60,50,40,.22)'; g.beginPath(); g.ellipse(340, view === TOP ? 440 : 655, 190, view === TOP ? 170 : 26, 0, 0, 7); g.fill();
+  const clay = g.createLinearGradient(150, 0, 450, 0);
+  [[0, '#7d3f22'], [0.3, '#d98a55'], [0.6, '#a9582f'], [1, '#4e2414']].forEach((s) => clay.addColorStop(...s));
+  const handle = (side) => { g.strokeStyle = '#6b341c'; g.lineWidth = 26; g.beginPath(); g.moveTo(300 + side * 62, 215); g.bezierCurveTo(300 + side * 210, 190, 300 + side * 215, 400, 300 + side * 122, 430); g.stroke(); };
+  if (view === TOP) {
+    g.strokeStyle = '#6b341c'; g.lineWidth = 28; g.beginPath(); g.moveTo(400, 400); g.lineTo(505, 400); g.stroke();
+    g.fillStyle = clay; g.beginPath(); g.arc(300, 400, 145, 0, 7); g.fill();
+    g.fillStyle = '#e0a06c'; g.beginPath(); g.moveTo(240, 350); g.lineTo(180, 400); g.lineTo(240, 450); g.arc(300, 400, 78, 2.4, -2.4, true); g.fill();
+    g.fillStyle = '#2a130a'; g.beginPath(); g.arc(300, 400, 62, 0, 7); g.fill();
+    return c;
+  }
+  if (view === FRONT) handle(1);
+  if (view === BACK) handle(-1);
+  const body = () => { g.beginPath(); g.moveTo(238, 170); g.bezierCurveTo(262, 270, 150, 330, 152, 470); g.bezierCurveTo(154, 580, 210, 640, 235, 650); g.lineTo(365, 650); g.bezierCurveTo(390, 640, 446, 580, 448, 470); g.bezierCurveTo(450, 330, 338, 270, 362, 170); g.closePath(); };
+  body(); g.fillStyle = clay; g.fill();
+  g.save(); body(); g.clip();
+  g.fillStyle = 'rgba(240,225,195,.85)'; g.fillRect(100, 405, 400, 34);
+  g.fillStyle = 'rgba(45,25,15,.8)'; g.fillRect(100, 455, 400, 12);
+  g.restore();
+  const s = view === FRONT ? -1 : view === BACK ? 1 : 0;
+  g.fillStyle = '#c47a48';
+  if (s) { g.beginPath(); g.moveTo(300 + s * 40, 172); g.lineTo(300 + s * 112, 150); g.lineTo(300 + s * 56, 235); g.fill(); }
+  if (view === LEFT) { g.beginPath(); g.moveTo(262, 165); g.lineTo(338, 165); g.lineTo(300, 260); g.fill(); }
+  if (view === RIGHT) { g.fillStyle = '#6b341c'; g.fillRect(286, 200, 28, 235); }
+  g.fillStyle = '#35190d'; g.beginPath(); g.ellipse(300, 170, 62, 13, 0, 0, 7); g.fill();
+  return c;
+}
+
+// ---------- Съёмка ----------
+const shots = new Array(5).fill(null);
+let now = 0, stream = null, note = '';
+const thumbs = NAMES.map((n, i) => {
+  const b = document.createElement('button');
+  b.addEventListener('click', () => { now = i; note = ''; refresh(); });
+  $('thumbs').append(b);
+  return b;
+});
+function refresh() {
+  thumbs.forEach((b, i) => {
+    b.className = i === now ? 'now' : '';
+    b.setAttribute('aria-label', `${NAMES[i]}: ${shots[i] ? 'снято, нажмите, чтобы переснять' : 'не снято'}`);
+    b.replaceChildren();
+    if (shots[i]) { const c = canvas(150, 200); c.getContext('2d').drawImage(shots[i].photo, 0, 0, 150, 200); b.append(c); }
+    b.append(Object.assign(document.createElement('span'), { textContent: NAMES[i] }));
+  });
+  const full = shots.every(Boolean);
+  $('make').disabled = !full;
+  $('make').className = full ? 'main' : '';
+  $('snap').className = full ? '' : 'main';
+  $('snap').textContent = !stream ? 'Открыть камеру' : shots[now] ? 'Переснять' : 'Снять';
+  $('still').hidden = !!stream || !shots[now];
+  if (shots[now]) $('still').getContext('2d').drawImage(shots[now].photo, 0, 0);
+  $('say').textContent = note || (full ? 'Все пять есть. Можно собирать.' : `Снимок ${now + 1} из 5: ${NAMES[now]}. Предмет в рамке, фон ровный.`);
+}
+function take(source, w, h) {
+  const c = canvas(W, H), k = Math.max(W / w, H / h);
+  c.getContext('2d', { willReadFrequently: true }).drawImage(source, (W - w * k) / 2, (H - h * k) / 2, w * k, h * k);
+  const i = now;
+  shots[i] = analyse(c);
+  note = shots[i].found ? '' : `Предмет ${NAMES[i]} не отделился от фона. Можно переснять на ровном фоне.`;
+  const next = shots.findIndex((s) => !s);
+  if (next >= 0) now = next;
+  scene = null;
+  refresh();
+}
+function stopCamera() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = null; $('cam').srcObject = null;
+}
+$('snap').addEventListener('click', async () => {
+  const cam = $('cam');
+  if (stream) { if (cam.videoWidth) take(cam, cam.videoWidth, cam.videoHeight); return; }
+  try {
+    if (!navigator.mediaDevices) throw 0;
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } } });
+    cam.srcObject = stream;
+    await cam.play();
+    note = '';
+  } catch { stopCamera(); note = 'Камера недоступна. Снимки можно взять из галереи.'; }
+  refresh();
+});
+$('file').addEventListener('change', async (e) => {
+  const files = [...e.target.files].slice(0, 5);
+  e.target.value = '';
+  for (const f of files) {
+    const img = new Image(), url = URL.createObjectURL(f);
+    img.src = url;
+    try { await img.decode(); take(img, img.naturalWidth, img.naturalHeight); } catch { note = 'Этот файл не открылся как снимок.'; refresh(); }
+    URL.revokeObjectURL(url);
+  }
+});
+document.addEventListener('visibilitychange', () => { if (document.hidden && stream) { stopCamera(); refresh(); } });
+
+// ---------- Показ и наклон ----------
+let scene = null, mode = 0, seed = 1, art = null, dirty = true, last = 0;
+const cache = new Map(), aim = { x: 0, y: 0 }, tilt = { x: 0, y: 0 };
+let rest = null;
+function onTilt(e) {
+  if (e.beta === null || e.gamma === null) return;
+  // Поворот от исходной позы вокруг осей самого телефона: работает и лёжа, и стоя
+  const [a, b, g] = [e.alpha || 0, e.beta, e.gamma].map((v) => (v * Math.PI) / 180), { sin, cos } = Math;
+  const m = [
+    cos(a) * cos(g) - sin(a) * sin(b) * sin(g), -cos(b) * sin(a), cos(a) * sin(g) + cos(g) * sin(a) * sin(b),
+    cos(g) * sin(a) + cos(a) * sin(b) * sin(g), cos(a) * cos(b), sin(a) * sin(g) - cos(a) * cos(g) * sin(b),
+    -cos(b) * sin(g), sin(b), cos(b) * cos(g)];
+  if (!rest) rest = m;
+  const rel = (i, j) => rest[i] * m[j] + rest[i + 3] * m[j + 3] + rest[i + 6] * m[j + 6];
+  const px = (rel(2, 1) - rel(1, 2)) / 2, py = (rel(0, 2) - rel(2, 0)) / 2;
+  const s = (((screen.orientation && screen.orientation.angle) || 0) * Math.PI) / 180;
+  aim.x = clamp((py * cos(s) - px * sin(s)) / 0.34, -1, 1); aim.y = clamp(-(px * cos(s) + py * sin(s)) / 0.34, -1, 1);
+  rest = rest.map((v, i) => v + (m[i] - v) * 0.002); // новая поза постепенно становится исходной
+}
+function askTilt() { // прямо в нажатии: этого требует iOS
+  const D = window.DeviceOrientationEvent;
+  rest = null;
+  const go = () => { removeEventListener('deviceorientation', onTilt); addEventListener('deviceorientation', onTilt); };
+  if (D && D.requestPermission) D.requestPermission().then((a) => a === 'granted' && go()).catch(() => {});
+  else go();
+}
+$('art').addEventListener('pointermove', (e) => {
+  const b = $('art').getBoundingClientRect();
+  aim.x = clamp(((e.clientX - b.left) / b.width) * 2 - 1, -1, 1); aim.y = clamp(((e.clientY - b.top) / b.height) * 2 - 1, -1, 1);
+});
+for (const n of ['pointerleave', 'pointercancel']) $('art').addEventListener(n, () => { aim.x = aim.y = 0; });
+function build() {
+  if (!scene) { scene = makeScene(shots); cache.clear(); }
+  const key = mode + ':' + seed;
+  if (!cache.has(key)) cache.set(key, compose(scene, mode, seed));
+  art = cache.get(key); dirty = true;
+  [...$('modes').children].forEach((b, i) => b.setAttribute('aria-pressed', i === mode));
+}
+function open() {
+  stopCamera();
+  $('shoot').hidden = true; $('show').hidden = false;
+  build();
+  requestAnimationFrame(frame);
+}
+function frame(t) {
+  if ($('show').hidden) return;
+  const dt = Math.min(0.1, (t - last) / 1000 || 0), k = 1 - Math.exp(-dt / 0.18), c = $('art');
+  last = t;
+  const dx = (aim.x - tilt.x) * k, dy = (aim.y - tilt.y) * k;
+  tilt.x += dx; tilt.y += dy;
+  const w = Math.round(c.clientWidth * Math.min(3, devicePixelRatio || 1));
+  if (w && c.width !== w) { c.width = w; c.height = Math.round((w * H) / W); dirty = true; }
+  if (dirty || Math.abs(dx) + Math.abs(dy) > 1e-4) { dirty = false; paint(c.getContext('2d'), art, scene, tilt.x, tilt.y, c.width / W); }
+  requestAnimationFrame(frame);
+}
+[...$('modes').children].forEach((b, i) => b.addEventListener('click', () => { mode = i; build(); }));
+$('again').addEventListener('click', () => { seed++; build(); });
+$('back').addEventListener('click', () => { $('show').hidden = true; $('shoot').hidden = false; refresh(); });
+$('make').addEventListener('click', () => { askTilt(); open(); });
+function example() { for (let i = 0; i < 5; i++) shots[i] = analyse(jug(i)); now = 0; note = ''; scene = null; refresh(); }
+$('demo').addEventListener('click', () => { askTilt(); example(); open(); });
+refresh();
+if (new URLSearchParams(location.search).has('demo')) { example(); open(); }
+</script>
+</body>
+</html>
